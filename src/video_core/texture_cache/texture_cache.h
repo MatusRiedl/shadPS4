@@ -374,9 +374,16 @@ private:
         }
     }
 
+    /// The guest memory of an image while its pages were still watched.
+    struct GuestState {
+        u64 hash;
+        u64 time_us;
+    };
+
     /// Copies image memory back to CPU.
     void DownloadImageMemory(ImageId image_id,
-                             DownloadMemoryFlags flags = DownloadMemoryFlags::None);
+                             DownloadMemoryFlags flags = DownloadMemoryFlags::None,
+                             std::optional<GuestState> guest_state = std::nullopt);
 
     /// Register image in the page table
     void RegisterImage(ImageId image);

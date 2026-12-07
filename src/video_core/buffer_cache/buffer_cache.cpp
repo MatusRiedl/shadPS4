@@ -30,6 +30,8 @@
 
 #include <vk_mem_alloc.h>
 
+#include "video_core/writeback_log.h"
+
 namespace VideoCore {
 
 // Overtime switches, see common/overtime_switch.h.
@@ -546,6 +548,7 @@ void BufferCache::DownloadMemory(std::unique_lock<std::mutex>& lk, const Buffer*
         download.Invalidate();
         for (const auto& copy : copies) {
             auto* dst_addr = std::bit_cast<u8*>(arena_base + copy.srcOffset);
+            writeback_log.Add(WritebackLog::Path::Buffer, arena_base + copy.srcOffset, copy.size);
             memory->TryWriteBacking(dst_addr, download.mapped + (copy.dstOffset - download.offset),
                                     copy.size);
         }
@@ -683,6 +686,7 @@ void BufferCache::DownloadAhead(std::unique_lock<std::mutex>& lk,
     for (size_t i = 0; i < windows.size(); ++i) {
         const VAddr arena_base = windows[i].arena->cpu_addr;
         for (const auto& copy : window_copies[i].copies) {
+            writeback_log.Add(WritebackLog::Path::Buffer, arena_base + copy.srcOffset, copy.size);
             memory->TryWriteBacking(std::bit_cast<u8*>(arena_base + copy.srcOffset),
                                     staging_data + copy.dstOffset, copy.size);
         }
@@ -872,6 +876,7 @@ void BufferCache::ReadEdgeImagePages(const Image& image) {
             for (const auto& copy : copies) {
                 const VAddr copy_device_addr = base + copy.srcOffset;
                 const u64 dst_offset = copy.dstOffset - download.offset;
+                writeback_log.Add(WritebackLog::Path::ImageEdge, copy_device_addr, copy.size);
                 memory->TryWriteBacking(std::bit_cast<u8*>(copy_device_addr),
                                         download.mapped + dst_offset, copy.size);
             }

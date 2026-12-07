@@ -23,6 +23,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
+#include "video_core/writeback_log.h"
+
 namespace Vulkan {
 
 using Shader::HwStage;
@@ -689,12 +691,55 @@ bool PipelineCache::RefreshGraphicsKey() {
     return true;
 }
 
+// Overtime: a program whose memory holds no shader. The draw or dispatch is skipped and the log
+// says what is there and which GPU result was last written over it. Class Core: the Render classes
+// are filtered out of most players' logs.
+static void ReportMissingShader(Shader::HwStage stage, const u32* code) {
+    static u64 total = 0;
+    static std::vector<const u32*> reported;
+    static std::chrono::steady_clock::time_point last_repeat{};
+    ++total;
+    const auto now_point = std::chrono::steady_clock::now();
+    if (std::ranges::find(reported, code) != reported.end()) {
+        // Again every 30 s: reports keep only the start and the end of a long log.
+        if (code != reported.front() || now_point - last_repeat < std::chrono::seconds(30)) {
+            return;
+        }
+    } else if (reported.size() >= 32) {
+        return;
+    } else {
+        reported.push_back(code);
+    }
+    last_repeat = now_point;
+    const VAddr address = std::bit_cast<VAddr>(code);
+    // Critical: what the app takes as the sign to send a report.
+    LOG_CRITICAL(Core,
+                 "Overtime missing shader: stage {}, address {:#x}, skipped (so far {}), code "
+                 "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+                 static_cast<u32>(stage), address, total, code[0], code[1], code[2], code[3],
+                 code[4], code[5], code[6], code[7]);
+    const u64 now = VideoCore::WritebackLog::NowUs();
+    bool any = false;
+    VideoCore::writeback_log.ForEachLast(
+        address, 0x4000 * sizeof(u32), [&](VideoCore::WritebackLog::Path path, const auto& entry) {
+            any = true;
+            LOG_ERROR(Core, "Overtime missing shader: written by {} {:#x} + {:#x}, {} ms before",
+                      VideoCore::WritebackLog::Name(path), entry.address, entry.size,
+                      (now - entry.time_us) / 1000);
+        });
+    if (!any) {
+        LOG_ERROR(Core, "Overtime missing shader: no GPU result was written there ({})",
+                  VideoCore::writeback_log.Coverage(now));
+    }
+}
+
 bool PipelineCache::RefreshGraphicsStages() {
     const auto& regs = liverpool->regs;
     auto& key = graphics_key;
     fetch_shader = nullptr;
 
     Shader::Backend::Bindings binding{};
+    bool missing_shader = false;
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -711,9 +756,23 @@ bool PipelineCache::RefreshGraphicsStages() {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto params = AmdGpu::TryGetParams(*pgm);
+        // A geometry stage also reads the copy shader (BuildRuntimeInfo).
+        const bool copy_missing =
+            stage_in == HwStage::Geometry && !AmdGpu::TryGetParams(regs.vs_program);
+        if (!params || copy_missing) [[unlikely]] {
+            if (!params) {
+                ReportMissingShader(stage_in, pgm->template Address<u32*>());
+            } else {
+                ReportMissingShader(HwStage::Vertex, regs.vs_program.Address<u32*>());
+            }
+            key.stage_hashes[stage_out_idx] = 0;
+            infos[stage_out_idx] = nullptr;
+            missing_shader = true;
+            return false;
+        }
         std::tie(infos[stage_out_idx], modules[stage_out_idx], key.stage_hashes[stage_out_idx]) =
-            GetProgram(stage_in, stage_out, params, binding);
+            GetProgram(stage_in, stage_out, *params, binding);
         return true;
     };
 
@@ -721,6 +780,10 @@ bool PipelineCache::RefreshGraphicsStages() {
     modules.fill(nullptr);
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (missing_shader) [[unlikely]] {
+        // Not the same as a draw without a fragment shader.
+        return false;
+    }
 
     const auto* fs_info = infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -784,6 +847,9 @@ bool PipelineCache::RefreshGraphicsStages() {
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
         bind_stage(HwStage::Vertex, SwStage::Vertex);
+        if (missing_shader) [[unlikely]] {
+            return false;
+        }
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
@@ -811,9 +877,13 @@ bool PipelineCache::RefreshGraphicsStages() {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    const auto cs_params = AmdGpu::TryGetParams(cs_pgm);
+    if (!cs_params) [[unlikely]] {
+        ReportMissingShader(HwStage::Compute, cs_pgm.Address<u32*>());
+        return false;
+    }
     std::tie(infos[0], modules[0], compute_key.value) =
-        GetProgram(HwStage::Compute, SwStage::Compute, cs_params, binding);
+        GetProgram(HwStage::Compute, SwStage::Compute, *cs_params, binding);
     return true;
 }
 
