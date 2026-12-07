@@ -25,6 +25,7 @@
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/writeback_log.h"
 
 namespace VideoCore {
 
@@ -156,7 +157,8 @@ void TextureCache::ProcessDownloadImages() {
     scheduler.PopPendingOperations();
 }
 
-void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags) {
+void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags flags,
+                                       std::optional<GuestState> guest_state) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
@@ -203,8 +205,34 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
 
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
 
-    const auto write_data = [this, image_addr, copy_size, download, discard_buffer_cache, is_sync] {
+    const auto write_data = [this, image_addr, image_size, copy_size, download,
+                             discard_buffer_cache, is_sync, guest_state] {
         download.Invalidate();
+        // Overtime: the collector stops watching an image's pages before the GPU has copied it, so
+        // the guest may have put other data there in the meantime, and that data is the newer.
+        if (guest_state && HashBackingMemory(image_addr, image_size) != guest_state->hash) {
+            // Not when the difference can be a write of our own (an aliased image, a readback).
+            bool own_write = false;
+            writeback_log.ForEachLast(image_addr, image_size, [&](auto, const auto& entry) {
+                own_write |= entry.time_us >= guest_state->time_us;
+            });
+            static u32 reused = 0;
+            if (!own_write) {
+                if (++reused <= 32 || reused % 256 == 0) {
+                    LOG_WARNING(Core,
+                                "Overtime collector: the guest reused {:#x} + {:#x} during the "
+                                "copy, image not written back ({} so far)",
+                                image_addr, image_size, reused);
+                }
+                if (!is_sync) {
+                    runtime.GetStagingPool().FreeDeferred(download);
+                }
+                return;
+            }
+        }
+        writeback_log.Add(discard_buffer_cache ? WritebackLog::Path::CollectorImage
+                                               : WritebackLog::Path::LinearImage,
+                          image_addr, copy_size);
         if (discard_buffer_cache) {
             buffer_cache.WriteAndUnmarkGpuModified(image_addr, download.mapped, copy_size);
         } else {
@@ -1196,7 +1224,7 @@ void TextureCache::GarbageCollectImages() {
     u64 ticks_to_destroy = 0;
     u64 below_tick = 0;
     size_t num_deletions = 0;
-    boost::container::small_vector<ImageId, 8> download_queue;
+    boost::container::small_vector<std::pair<ImageId, GuestState>, 8> download_queue;
     boost::container::small_vector<ImageId, 8> maybe_download;
 
     // gc_tick at the start of that second (an older one when no submission came in it; 0, so
@@ -1235,6 +1263,11 @@ void TextureCache::GarbageCollectImages() {
         const auto image_id = slot_images.GetSlotId(image);
         if (download) {
             ++gc_log.downloaded;
+            GuestState guest_state{};
+            if (image.gpu_hash == 0) {
+                guest_state = {HashBackingMemory(image.info.guest_address, image.info.guest_size),
+                               WritebackLog::NowUs()};
+            }
             UntrackImage(image_id);
             UnregisterImage(image_id);
             if (image.gpu_hash != 0) {
@@ -1242,7 +1275,7 @@ void TextureCache::GarbageCollectImages() {
                                         true, true);
                 maybe_download.push_back(image_id);
             } else {
-                download_queue.push_back(image_id);
+                download_queue.emplace_back(image_id, guest_state);
             }
         } else {
             FreeImage(image_id);
@@ -1286,18 +1319,18 @@ void TextureCache::GarbageCollectImages() {
             const auto& image = slot_images[image_id];
             const u64 hash = HashBackingMemory(image.info.guest_address, image.info.guest_size);
             if (image.gpu_hash == hash) {
-                download_queue.push_back(image_id);
+                download_queue.emplace_back(image_id, GuestState{hash, WritebackLog::NowUs()});
             } else {
                 DeleteImage(image_id);
             }
         }
     }
 
-    for (const auto& image_id : download_queue) {
+    for (const auto& [image_id, guest_state] : download_queue) {
         buffer_cache.ReadEdgeImagePages(slot_images[image_id]);
     }
-    for (const auto& image_id : download_queue) {
-        DownloadImageMemory(image_id, DownloadMemoryFlags::DiscardBufferCache);
+    for (const auto& [image_id, guest_state] : download_queue) {
+        DownloadImageMemory(image_id, DownloadMemoryFlags::DiscardBufferCache, guest_state);
     }
 
     if (!download_queue.empty()) {
@@ -1309,7 +1342,7 @@ void TextureCache::GarbageCollectImages() {
         scheduler.PopPendingOperations();
     }
 
-    for (const auto& image_id : download_queue) {
+    for (const auto& [image_id, guest_state] : download_queue) {
         DeleteImage(image_id);
     }
 }
