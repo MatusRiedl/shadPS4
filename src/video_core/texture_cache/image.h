@@ -185,6 +185,9 @@ public:
     u64 gpu_hash{};
     u64 head_hash{};
     u64 tail_hash{};
+    /// Overtime: scheduler tick of the last GPU write into the image's range that did not start at
+    /// its address (0: none). The collector does not write the image back after one.
+    u64 inside_gpu_write_tick{};
 
     struct {
         u32 texture : 1;

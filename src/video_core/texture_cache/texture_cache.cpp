@@ -100,6 +100,29 @@ static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     return hash;
 }
 
+// Overtime: the address of the first shader header ("OrbShdr") in guest memory, 0 when there is
+// none. A header split across two pages is not seen.
+static VAddr FindShaderHeader(VAddr virtual_addr, u64 size) {
+    constexpr auto& sig = AmdGpu::BinaryInfo::signature_ref;
+    const auto& backing_pages = Core::Memory::Instance()->GetAddressSpace().BackingPages();
+    while (size) {
+        const u64 page = virtual_addr >> Core::GUEST_PAGE_BITS;
+        const u64 offset_in_page = virtual_addr & (Core::GUEST_PAGE_SIZE - 1);
+        const u64 part = std::min<u64>(Core::GUEST_PAGE_SIZE - offset_in_page, size);
+        if (auto* entry = backing_pages.find(page); entry && *entry) {
+            const u8* begin = *entry + offset_in_page;
+            const u8* end = begin + part;
+            const u8* hit = std::search(begin, end, sig.begin(), sig.end());
+            if (hit != end) {
+                return virtual_addr + static_cast<u64>(hit - begin);
+            }
+        }
+        size -= part;
+        virtual_addr += part;
+    }
+    return 0;
+}
+
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                            BufferCache& buffer_cache_, PageManager& page_manager_)
@@ -319,6 +342,14 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         });
         next = next_end > next ? next_end : end;
     }
+    // Overtime: a write into the middle of a GPU-written image leaves the image valid for draws
+    // (as before) but stops the collector writing it back over the newer bytes.
+    const u64 tick = scheduler.CurrentTick();
+    ForEachImageInRegion(address, max_size, [&](ImageId, Image& image) {
+        if (image.info.guest_address != address && True(image.flags & ImageFlagBits::GpuModified)) {
+            image.inside_gpu_write_tick = tick;
+        }
+    });
 }
 
 void TextureCache::MarkAsMaybeGpuDirty(VAddr addr, size_t size) {
@@ -1254,9 +1285,33 @@ void TextureCache::GarbageCollectImages() {
         }
         // An edge write means the guest reused the memory, so the image is freed without download.
         MarkDirtyIfEdgesModified(image);
-        const bool download = image.HasGpuValidData();
+        bool download = image.HasGpuValidData();
         if (download && (!pressured || !image.CanBeDownloaded())) {
             return false;
+        }
+        if (download) {
+            // Overtime: the guest's memory can be newer than the image. A GPU write into its
+            // middle after its last use, or shader code in its range, means the guest reused it;
+            // a write-back would put old pixels over that (a "Shader binary info not found").
+            const bool inside = image.inside_gpu_write_tick != 0 &&
+                                image.inside_gpu_write_tick >= image.tick_accessed_last;
+            const VAddr header =
+                inside ? 0 : FindShaderHeader(image.info.guest_address, image.info.guest_size);
+            if (inside || header) {
+                download = false;
+                static u32 refused = 0;
+                if (++refused <= 32 || refused % 256 == 0) {
+                    LOG_WARNING(Core,
+                                "Overtime collector: {:#x} + {:#x} not written back, {} ({} so "
+                                "far; flags {:#x}, {}, unused for {} ticks)",
+                                image.info.guest_address, image.info.guest_size,
+                                inside ? "a GPU write landed inside it"
+                                       : fmt::format("shader code at {:#x}", header),
+                                refused, static_cast<u32>(image.flags),
+                                image.IsUntracked() ? "untracked" : "tracked",
+                                scheduler.CurrentTick() - image.tick_accessed_last);
+                }
+            }
         }
         --num_deletions;
         ++gc_log.freed;
