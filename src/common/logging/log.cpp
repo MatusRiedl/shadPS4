@@ -1,9 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <fmt/std.h>
 #include <spdlog/sinks/async_sink.h>
 #include <spdlog/sinks/dup_filter_sink.h>
@@ -38,6 +43,37 @@ namespace Common::Log {
 
 static std::shared_ptr<spdlog_stdout> g_console_sink;
 static std::shared_ptr<LogFileSink> g_shad_file_sink;
+// Overtime: kept so Flush() can drain the queue; a crash line written just before exit reaches the file.
+static std::shared_ptr<spdlog::sinks::async_sink> g_async_sink;
+// Overtime: the async queue reaches the file once a second, so a hang that Windows ends (0xCFFFFFFF) or a kill still
+// leaves the log up to its last second. g_sink_mutex guards g_async_sink between the flusher and UpdateSinks/Shutdown.
+static std::mutex g_sink_mutex;
+static std::jthread g_flusher;
+
+static std::shared_ptr<spdlog::sinks::async_sink> CurrentAsyncSink() {
+    std::scoped_lock lock{g_sink_mutex};
+    return g_async_sink;
+}
+
+static void StartFlusher() {
+    if (g_flusher.joinable()) {
+        return;
+    }
+    g_flusher = std::jthread([](std::stop_token stop) {
+        std::mutex m;
+        std::condition_variable_any cv;
+        std::unique_lock lock{m};
+        while (!stop.stop_requested()) {
+            cv.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+            if (stop.stop_requested()) {
+                break;
+            }
+            if (const auto async = CurrentAsyncSink(); async != nullptr) {
+                async->flush(); // queued: the worker flushes the file sink after what is queued before it
+            }
+        }
+    });
+}
 static std::array<std::unique_ptr<spdlog::logger>, NUM_LOG_CLASSES> ALL_LOGGERS{};
 
 std::array<Level, NUM_LOG_CLASSES> g_class_levels{};
@@ -156,9 +192,20 @@ void Switch(std::string_view game_filename, bool append_log) {
     g_shad_file_sink->session_file_helper_.open(
         (GetUserPath(Common::FS::PathType::LogDir) / game_filename).string(),
         !(append_log || EmulatorSettings.IsLogAppend()));
+    if (!EmulatorSettings.IsLogSync()) {
+        StartFlusher();
+    }
 }
 
 void Shutdown() {
+    if (g_flusher.joinable()) {
+        g_flusher.request_stop();
+        g_flusher.join();
+    }
+    {
+        std::scoped_lock lock{g_sink_mutex};
+        g_async_sink.reset();
+    }
     for (auto& logger : ALL_LOGGERS) {
         logger.reset();
     }
@@ -168,6 +215,10 @@ void Shutdown() {
 }
 
 void Flush() {
+    if (const auto async = CurrentAsyncSink(); async != nullptr) {
+        async->flush();
+        (void)async->wait_all(std::chrono::milliseconds(2000));
+    }
     if (g_shad_file_sink != nullptr) {
         g_shad_file_sink->flush();
     }
@@ -180,8 +231,13 @@ void Flush() {
 void UpdateSinks() {
     std::initializer_list<spdlog::sink_ptr> sinks{g_console_sink, g_shad_file_sink};
 
-    std::initializer_list<spdlog::sink_ptr> async_sink{std::make_shared<spdlog::sinks::async_sink>(
-        spdlog::sinks::async_sink::config{.sinks = sinks})};
+    auto async = std::make_shared<spdlog::sinks::async_sink>(
+        spdlog::sinks::async_sink::config{.sinks = sinks});
+    {
+        std::scoped_lock lock{g_sink_mutex};
+        g_async_sink = async;
+    }
+    std::initializer_list<spdlog::sink_ptr> async_sink{async};
 
     std::initializer_list<spdlog::sink_ptr> dup_filter{
         std::make_shared<spdlog::sinks::dup_filter_sink_mt>(

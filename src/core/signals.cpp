@@ -11,6 +11,7 @@
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/linker.h"
 #include "core/signals.h"
 #include "emulator.h"
 
@@ -20,14 +21,129 @@ static constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 #else
 #include <csignal>
 #include <pthread.h>
+#endif
 #ifdef ARCH_X86_64
 #include <Zydis/Formatter.h>
-#endif
 #endif
 
 namespace Core {
 
+static std::string DisassembleInstruction(void* code_address) {
+    char buffer[256] = "<unable to decode>";
+
+#ifdef ARCH_X86_64
+    ZydisDecodedInstruction instruction;
+    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+    const auto status =
+        Common::Decoder::Instance()->decodeInstruction(instruction, operands, code_address);
+    if (ZYAN_SUCCESS(status)) {
+        ZydisFormatter formatter;
+        ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
+        ZydisFormatterFormatInstruction(&formatter, &instruction, operands,
+                                        instruction.operand_count_visible, buffer, sizeof(buffer),
+                                        reinterpret_cast<u64>(code_address), ZYAN_NULL);
+    }
+#endif
+
+    return buffer;
+}
+
 #if defined(_WIN32)
+
+// Overtime crash dump: a crash report names the caller, not only the faulting address.
+// True when [address, address + size) is committed, readable memory.
+static bool OvertimeReadable(u64 address, u64 size) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (address == 0 || VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) == 0) {
+        return false;
+    }
+    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+    const u64 end = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+    return address + size <= end;
+}
+
+// "eboot.bin+0x1234" for a guest address, "shadPS4.exe+0x1234" for host code, else the address.
+static std::string OvertimeWhere(u64 address, bool host_too) {
+    if (auto* module = Common::Singleton<Core::Linker>::Instance()->FindByAddress(address)) {
+        return fmt::format("{}+{:#x}", module->name, address - module->GetBaseAddress());
+    }
+    if (host_too) {
+        HMODULE handle = nullptr;
+        char path[MAX_PATH] = {};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(address), &handle) &&
+            GetModuleFileNameA(handle, path, MAX_PATH) != 0) {
+            std::string_view name{path};
+            if (const auto slash = name.find_last_of("\\/"); slash != std::string_view::npos) {
+                name.remove_prefix(slash + 1);
+            }
+            return fmt::format("{}+{:#x}", name, address - reinterpret_cast<u64>(handle));
+        }
+    }
+    return fmt::format("{:#x}", address);
+}
+
+// A return address follows a call: E8 rel32, or FF /2 in its 2, 3, 6 or 7 byte forms.
+static bool OvertimeFollowsCall(u64 address) {
+    if (!OvertimeReadable(address - 7, 7)) {
+        return false;
+    }
+    const auto* p = reinterpret_cast<const u8*>(address);
+    if (p[-5] == 0xE8) {
+        return true;
+    }
+    for (const int back : {2, 3, 6, 7}) {
+        if (p[-back] == 0xFF && ((p[-back + 1] >> 3) & 7) == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void OvertimeCrashDump(const CONTEXT* ctx) {
+    static thread_local bool in_dump = false;
+    if (ctx == nullptr || in_dump) {
+        return;
+    }
+    in_dump = true;
+    LOG_ERROR(Debug,
+              "Overtime crash regs: rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} "
+              "rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} "
+              "r13={:#x} r14={:#x} r15={:#x}",
+              ctx->Rip, ctx->Rsp, ctx->Rbp, ctx->Rax, ctx->Rbx, ctx->Rcx, ctx->Rdx, ctx->Rsi,
+              ctx->Rdi, ctx->R8, ctx->R9, ctx->R10, ctx->R11, ctx->R12, ctx->R13, ctx->R14,
+              ctx->R15);
+    const std::string code = OvertimeReadable(ctx->Rip, 16)
+                                 ? DisassembleInstruction(reinterpret_cast<void*>(ctx->Rip))
+                                 : std::string{"<unreadable>"};
+    LOG_ERROR(Debug, "Overtime crash at: {} {}", OvertimeWhere(ctx->Rip, true), code);
+
+    // Return addresses into game modules, read from the stack (newest first).
+    std::string stack;
+    int found = 0;
+    constexpr u64 ScanBytes = 64 * 1024;
+    const u64 rsp = ctx->Rsp & ~u64{7};
+    for (u64 slot = rsp; slot < rsp + ScanBytes && found < 32; slot += 8) {
+        if ((slot & 0xFFF) == 0 || slot == rsp) {
+            if (!OvertimeReadable(slot, 8)) {
+                break;
+            }
+        }
+        const u64 value = *reinterpret_cast<const u64*>(slot);
+        auto* module = Common::Singleton<Core::Linker>::Instance()->FindByAddress(value);
+        if (module == nullptr || !OvertimeFollowsCall(value)) {
+            continue;
+        }
+        fmt::format_to(std::back_inserter(stack), "{}{}+{:#x}", found ? " " : "", module->name,
+                       value - module->GetBaseAddress());
+        ++found;
+    }
+    LOG_ERROR(Debug, "Overtime crash stack: {}", found ? stack : std::string{"<none>"});
+    in_dump = false;
+}
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     using namespace Libraries::Kernel;
@@ -144,6 +260,9 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         use_static_windows_guest_red_zone_protection ? static_protection_exception : true;
     if (report_unhandled) {
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+        if (pExp != nullptr) {
+            OvertimeCrashDump(pExp->ContextRecord);
+        }
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
     }
 
@@ -151,26 +270,6 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
 }
 
 #else
-
-static std::string DisassembleInstruction(void* code_address) {
-    char buffer[256] = "<unable to decode>";
-
-#ifdef ARCH_X86_64
-    ZydisDecodedInstruction instruction;
-    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-    const auto status =
-        Common::Decoder::Instance()->decodeInstruction(instruction, operands, code_address);
-    if (ZYAN_SUCCESS(status)) {
-        ZydisFormatter formatter;
-        ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
-        ZydisFormatterFormatInstruction(&formatter, &instruction, operands,
-                                        instruction.operand_count_visible, buffer, sizeof(buffer),
-                                        reinterpret_cast<u64>(code_address), ZYAN_NULL);
-    }
-#endif
-
-    return buffer;
-}
 
 static s32 NativeSiCodeToGuest(s32 sig, s32 code) {
     using namespace Libraries::Kernel;
