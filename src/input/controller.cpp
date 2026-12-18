@@ -360,7 +360,12 @@ void GameControllers::TryOpenSDLControllers() {
 }
 u8 GameControllers::GetGamepadIndexFromJoystickId(SDL_JoystickID id) {
     auto g = SDL_GetGamepadFromID(id);
-    ASSERT(g != nullptr);
+    if (g == nullptr) {
+        // Overtime: an event of a gamepad SDL has closed already (unplugged, or reopened while the
+        // controllers are opened at start-up): no index, not a crash
+        LOG_WARNING(Input, "Gamepad event for joystick {} that is not open", id);
+        return -1;
+    }
     for (int i = 0; i < 5; i++) {
         if (controllers[i]->m_sdl_gamepad == g) {
             return i;
