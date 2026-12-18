@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -133,16 +134,57 @@ static void OvertimeCrashDump(const CONTEXT* ctx) {
             }
         }
         const u64 value = *reinterpret_cast<const u64*>(slot);
-        auto* module = Common::Singleton<Core::Linker>::Instance()->FindByAddress(value);
-        if (module == nullptr || !OvertimeFollowsCall(value)) {
+        // Game modules first; host modules (shadPS4.exe, a GPU driver) too, for host crashes.
+        if (value < 0x10000 || !OvertimeFollowsCall(value)) {
             continue;
         }
-        fmt::format_to(std::back_inserter(stack), "{}{}+{:#x}", found ? " " : "", module->name,
-                       value - module->GetBaseAddress());
+        const std::string where = OvertimeWhere(value, true);
+        if (where.find('+') == std::string::npos) {
+            continue;
+        }
+        fmt::format_to(std::back_inserter(stack), "{}{}", found ? " " : "", where);
         ++found;
     }
     LOG_ERROR(Debug, "Overtime crash stack: {}", found ? stack : std::string{"<none>"});
     in_dump = false;
+}
+
+// Overtime: exception codes that end the process when nothing handles them (besides access
+// violations and illegal instructions, which are reported anyway).
+static bool OvertimeFatalCode(DWORD code) {
+    switch (code) {
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_STACK_OVERFLOW:
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_NONCONTINUABLE_EXCEPTION:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static const char* OvertimeCodeName(DWORD code) {
+    switch (code) {
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        return "integer divide by zero";
+    case EXCEPTION_INT_OVERFLOW:
+        return "integer overflow";
+    case EXCEPTION_PRIV_INSTRUCTION:
+        return "privileged instruction";
+    case EXCEPTION_IN_PAGE_ERROR:
+        return "in-page error";
+    case EXCEPTION_STACK_OVERFLOW:
+        return "stack overflow";
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+        return "array bounds exceeded";
+    case EXCEPTION_NONCONTINUABLE_EXCEPTION:
+        return "noncontinuable exception";
+    default:
+        return "other";
+    }
 }
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
@@ -264,6 +306,21 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
             OvertimeCrashDump(pExp->ContextRecord);
         }
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();
+    } else if (OvertimeFatalCode(code) && pExp != nullptr) {
+        // Overtime: with static red-zone protection only access violations and illegal
+        // instructions were reported, so a divide by zero (often in a GPU driver) ended the game
+        // with no line at all. Logged and flushed here; the exception goes on as before (a host
+        // handler further down may still take it).
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1) < 8) {
+            LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {} ({})", code,
+                         OvertimeWhere(reinterpret_cast<u64>(address), true),
+                         OvertimeCodeName(code));
+            if (code != EXCEPTION_STACK_OVERFLOW) { // too little stack left for the dump
+                OvertimeCrashDump(pExp->ContextRecord);
+            }
+            Common::Log::Flush();
+        }
     }
 
     return EXCEPTION_CONTINUE_SEARCH;

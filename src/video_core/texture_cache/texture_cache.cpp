@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <utility>
+#include <vector>
 #include <xxhash.h>
 
 #include "common/assert.h"
@@ -98,6 +100,40 @@ static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     const u64 hash = XXH3_64bits_digest(state);
     XXH3_freeState(state);
     return hash;
+}
+
+// Overtime: the shader code in guest memory [addr, addr + size) as offsets from addr, sorted:
+// for each shader header ("OrbShdr") the 64 KB before it (how far SearchBinaryInfo looks back
+// from a program's code) up to 64 bytes after it. A header split across two pages is not seen.
+static std::vector<std::pair<u64, u64>> FindShaderRanges(VAddr addr, u64 size) {
+    constexpr auto& sig = AmdGpu::BinaryInfo::signature_ref;
+    constexpr u64 reach = 0x4000 * sizeof(u32);
+    std::vector<std::pair<u64, u64>> out;
+    const auto& backing_pages = Core::Memory::Instance()->GetAddressSpace().BackingPages();
+    u64 pos = 0;
+    while (pos < size) {
+        const VAddr va = addr + pos;
+        const u64 page = va >> Core::GUEST_PAGE_BITS;
+        const u64 offset_in_page = va & (Core::GUEST_PAGE_SIZE - 1);
+        const u64 part = std::min<u64>(Core::GUEST_PAGE_SIZE - offset_in_page, size - pos);
+        if (auto* entry = backing_pages.find(page); entry && *entry) {
+            const u8* begin = *entry + offset_in_page;
+            const u8* end = begin + part;
+            for (const u8* hit = std::search(begin, end, sig.begin(), sig.end()); hit != end;
+                 hit = std::search(hit + 1, end, sig.begin(), sig.end())) {
+                const u64 at = pos + static_cast<u64>(hit - begin);
+                const u64 from = at > reach ? at - reach : 0;
+                const u64 to = std::min<u64>(at + 64, size);
+                if (!out.empty() && from <= out.back().second) {
+                    out.back().second = std::max(out.back().second, to);
+                } else {
+                    out.emplace_back(from, to);
+                }
+            }
+        }
+        pos += part;
+    }
+    return out;
 }
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -234,7 +270,37 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
                                                : WritebackLog::Path::LinearImage,
                           image_addr, copy_size);
         if (discard_buffer_cache) {
-            buffer_cache.WriteAndUnmarkGpuModified(image_addr, download.mapped, copy_size);
+            // Overtime: the guest can put shader code where a collected image lived without the
+            // image being marked dirty. A whole write-back puts old pixels over that code
+            // ("Shader binary info not found"); refusing the whole write-back loses the image's
+            // pixels (garbled jersey names and faces). So the image is written back around it: the
+            // 64 KB before each shader header (the reach of SearchBinaryInfo) and the header stay.
+            const auto shaders = FindShaderRanges(image_addr, copy_size);
+            if (shaders.empty()) {
+                buffer_cache.WriteAndUnmarkGpuModified(image_addr, download.mapped, copy_size);
+            } else {
+                u64 at = 0;
+                const auto write_part = [&](u64 end) {
+                    if (end > at) {
+                        buffer_cache.WriteAndUnmarkGpuModified(
+                            image_addr + at, static_cast<const u8*>(download.mapped) + at,
+                            end - at);
+                    }
+                };
+                for (const auto& [begin, end] : shaders) {
+                    write_part(begin);
+                    at = std::max(at, end);
+                }
+                write_part(copy_size);
+                static u32 kept = 0;
+                if (++kept <= 32 || kept % 256 == 0) {
+                    LOG_WARNING(Core,
+                                "Overtime collector: {:#x} + {:#x} written back around {} shader(s) "
+                                "at {:#x} ({} so far)",
+                                image_addr, copy_size, shaders.size(),
+                                image_addr + shaders.front().second - 64, kept);
+                }
+            }
         } else {
             Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr),
                                                       download.mapped, copy_size);
