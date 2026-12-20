@@ -524,6 +524,18 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
 
+        // Overtime: the same surface asked for in another compatible format with more mips or layers
+        // (e.g. 2 mips of R8G8B8A8Unorm over 1 mip of R8G8B8A8Srgb). A view cannot serve it: FindImage
+        // would free the cached image and fill the new one from stale guest memory, losing what the
+        // GPU drew (goalie pads in close-ups). Expand it instead, which carries the pixels over.
+        if (!merged_image_id && image_info.pixel_format != cache_image.info.pixel_format &&
+            image_info.type == cache_image.info.type && image_info.size == cache_image.info.size &&
+            image_info.tile_mode == cache_image.info.tile_mode &&
+            !cache_image.info.resources.Contains(image_info.resources) &&
+            IsVulkanFormatCompatible(cache_image.info.pixel_format, image_info.pixel_format)) {
+            return {ExpandImage(image_info, cache_image_id), -1, -1};
+        }
+
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
             image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
@@ -812,9 +824,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             image_id = {};
         } else if (!image_resolved.info.resources.Contains(info.resources)) {
             // The image was clearly picked up wrong.
+            const auto& old = image_resolved.info;
+            LOG_WARNING(Render_Vulkan,
+                        "Image overlap resolve failed: {:#x} {} {}x{} mips {} layers {} tile {} "
+                        "gpu data {} -> {:#x} {} {}x{} mips {} layers {} tile {}",
+                        old.guest_address, vk::to_string(old.pixel_format), old.size.width,
+                        old.size.height, old.resources.levels, old.resources.layers,
+                        static_cast<u32>(old.tile_mode), image_resolved.HasGpuValidData(),
+                        info.guest_address, vk::to_string(info.pixel_format), info.size.width,
+                        info.size.height, info.resources.levels, info.resources.layers,
+                        static_cast<u32>(info.tile_mode));
             FreeImage(image_id);
             image_id = {};
-            LOG_WARNING(Render_Vulkan, "Image overlap resolve failed");
         }
     }
     // Create and register a new image
