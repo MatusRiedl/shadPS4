@@ -183,6 +183,7 @@ public:
     u64 tick_accessed_last{};
     u64 cpu_hash{};
     u64 gpu_hash{};
+    u64 gc_keep_until{}; ///< Overtime: the collector keeps the image until this second
     u64 head_hash{};
     u64 tail_hash{};
 

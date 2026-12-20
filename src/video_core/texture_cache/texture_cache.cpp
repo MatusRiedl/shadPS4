@@ -1566,16 +1566,22 @@ void TextureCache::GarbageCollectImages() {
         // alone, so with dead bytes the image loses those pixels for good: the 64x32 maps that place
         // the name and the numbers on a jersey lost nearly all of their 4 KB. A small image frees
         // next to nothing, so it stays in VRAM; it is freed as usual once the guest writes there.
-        if (download && image.info.guest_size <= KEEP_WITH_SHADER_SIZE &&
-            !FindShaderRanges(image.info.guest_address, image.info.guest_size).empty()) {
-            static u32 kept = 0;
-            if (++kept == 1 || kept % 4096 == 0) {
-                LOG_WARNING(Core,
-                            "Overtime collector: {:#x} + {:#x} stays in VRAM, shader bytes in its "
-                            "memory ({} so far)",
-                            image.info.guest_address, image.info.guest_size, kept);
+        if (download && image.info.guest_size <= KEEP_WITH_SHADER_SIZE) {
+            if (second < image.gc_keep_until) {
+                return false;
             }
-            return false;
+            if (!FindShaderRanges(image.info.guest_address, image.info.guest_size).empty()) {
+                static u32 kept = 0;
+                if (image.gc_keep_until == 0 && (++kept <= 8 || kept % 64 == 0)) {
+                    LOG_WARNING(Core,
+                                "Overtime collector: {:#x} + {:#x} stays in VRAM, shader bytes in "
+                                "its memory ({} images so far)",
+                                image.info.guest_address, image.info.guest_size, kept);
+                }
+                // Looked at again in 5 s: the collector passes here hundreds of times a second.
+                image.gc_keep_until = second + 5;
+                return false;
+            }
         }
         --num_deletions;
         ++gc_log.freed;

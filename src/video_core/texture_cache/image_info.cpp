@@ -89,10 +89,12 @@ ImageInfo::ImageInfo(const AmdGpu::ColorBuffer& buffer, AmdGpu::CbDbExtent hint)
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
     alt_tile = Libraries::Kernel::sceKernelIsNeoMode() && buffer.info.alt_tile_mode;
-    // Overtime (OVERTIME_CB_SWIZZLE, on unless "0"): without it the collector writes a render
-    // target back with swizzle 0 and the texture then read from that memory uses its own swizzle,
-    // which swaps the tiles around (scrambled jersey names and numbers).
-    static const bool cb_swizzle = Overtime::SwitchOn("OVERTIME_CB_SWIZZLE");
+    // Overtime (OVERTIME_CB_SWIZZLE=1, a test switch, off by default): the render target's own
+    // bank swizzle. It made no difference in NHL 19, whose targets all have swizzle 0.
+    static const bool cb_swizzle = [] {
+        const char* v = std::getenv("OVERTIME_CB_SWIZZLE");
+        return v && v[0] == '1';
+    }();
     if (cb_swizzle) {
         bank_swizzle = static_cast<u8>(buffer.GetBankSwizzle());
     }
