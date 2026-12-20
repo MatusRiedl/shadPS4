@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -201,6 +203,119 @@ void CheckReload(const Image& image) {
 }
 } // namespace
 
+// Overtime (tests only): OVERTIME_TEXDUMP=<existing folder> saves the tiled bytes of every image the
+// collector writes back, and of every image later loaded from memory one of them covered, with a
+// log of the overlaps. To decode offline which step damages a texture. GPU thread only.
+namespace {
+struct TexDump {
+    static constexpr u64 MAX_IMAGE = 24_MB;
+    static constexpr u64 MAX_TOTAL = 6_GB;
+    struct Entry {
+        u64 seq;
+        VAddr addr;
+        u64 size;
+        u64 hash;
+        std::string what;
+    };
+    std::string dir;
+    std::FILE* log{};
+    u64 seq{}, total{};
+    std::vector<Entry> written;
+
+    TexDump() {
+        const char* path = std::getenv("OVERTIME_TEXDUMP");
+        if (path && path[0] != 0) {
+            dir = path;
+            log = std::fopen((dir + "/log.txt").c_str(), "w");
+        }
+    }
+
+    bool On() const {
+        return log != nullptr;
+    }
+
+    static std::string Describe(const Image& image) {
+        const auto& i = image.info;
+        return fmt::format("{:x}_{:x}_{}_{}x{}x{}_p{}_lp{}x{}_b{}_m{}_l{}_t{}_a{}_s{}_f{:x}_{}{}{}",
+                           i.guest_address, i.guest_size, vk::to_string(i.pixel_format),
+                           i.size.width, i.size.height, i.size.depth, i.pitch,
+                           u32(i.mips_layout[0].pitch), u32(i.mips_layout[0].height), i.num_bits,
+                           i.resources.levels, i.resources.layers, static_cast<u32>(i.tile_mode),
+                           u32(i.alt_tile), u32(i.bank_swizzle), static_cast<u32>(image.flags),
+                           image.usage.render_target ? "R" : "", image.usage.storage ? "S" : "",
+                           image.usage.texture ? "T" : "");
+    }
+
+    void Line(const std::string& text) {
+        std::fprintf(log, "%llu %s\n", static_cast<unsigned long long>(WritebackLog::NowUs()),
+                     text.c_str());
+        std::fflush(log);
+    }
+
+    void Save(u64 id, const char* kind, const std::string& what, const u8* data, u64 size) {
+        if (size > MAX_IMAGE || total + size > MAX_TOTAL) {
+            return;
+        }
+        total += size;
+        const auto name = fmt::format("{}/{:05}_{}_{}.bin", dir, id, kind, what);
+        if (std::FILE* f = std::fopen(name.c_str(), "wb")) {
+            std::fwrite(data, 1, size, f);
+            std::fclose(f);
+        }
+    }
+
+    static std::vector<u8> ReadBacking(VAddr addr, u64 size) {
+        std::vector<u8> out(size);
+        const auto& pages = Core::Memory::Instance()->GetAddressSpace().BackingPages();
+        for (u64 pos = 0; pos < size;) {
+            const VAddr va = addr + pos;
+            const u64 in_page = va & (Core::GUEST_PAGE_SIZE - 1);
+            const u64 part = std::min<u64>(Core::GUEST_PAGE_SIZE - in_page, size - pos);
+            if (auto* entry = pages.find(va >> Core::GUEST_PAGE_BITS); entry && *entry) {
+                std::memcpy(out.data() + pos, *entry + in_page, part);
+            }
+            pos += part;
+        }
+        return out;
+    }
+
+    void OnWritten(u64 id, VAddr addr, u64 size, const std::string& what, const u8* data) {
+        Save(id, "w", what, data, size);
+        if (written.size() >= 8192) {
+            written.erase(written.begin(), written.begin() + 4096);
+        }
+        written.push_back({id, addr, size, HashBackingMemory(addr, size), what});
+    }
+
+    void OnLoad(const Image& image) {
+        const VAddr addr = image.info.guest_address;
+        const u64 size = image.info.guest_size;
+        std::string hits;
+        u32 count = 0;
+        for (auto it = written.rbegin(); it != written.rend() && count < 8; ++it) {
+            if (it->addr < addr + size && addr < it->addr + it->size) {
+                ++count;
+                hits += fmt::format(" | {} {} {}", it->seq, it->what,
+                                    it->size > MAX_IMAGE                               ? "big"
+                                    : HashBackingMemory(it->addr, it->size) == it->hash ? "same"
+                                                                                        : "CHANGED");
+            }
+        }
+        if (count == 0) {
+            return;
+        }
+        const u64 id = ++seq;
+        const auto what = Describe(image);
+        Line(fmt::format("LOAD {} {} over{}", id, what, hits));
+        if (size <= MAX_IMAGE) {
+            const auto data = ReadBacking(addr, size);
+            Save(id, "r", what, data.data(), size);
+        }
+    }
+};
+TexDump tex_dump;
+} // namespace
+
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                            BufferCache& buffer_cache_, PageManager& page_manager_)
@@ -306,8 +421,25 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
 
     tile_manager.TileImage(image, buffer_copies, download.buffer, download.offset);
 
+    u64 dump_id = 0;
+    std::string dump_what;
+    if (tex_dump.On() && discard_buffer_cache) {
+        dump_id = ++tex_dump.seq;
+        dump_what = TexDump::Describe(image);
+        std::string others;
+        ForEachImageInRegion(image_addr, image_size, [&](ImageId id, Image& other) {
+            if (id != image_id) {
+                others += fmt::format(" | {}{}", TexDump::Describe(other),
+                                      other.tick_accessed_last > image.tick_accessed_last
+                                          ? " newer"
+                                          : " older");
+            }
+        });
+        tex_dump.Line(fmt::format("WRITE {} {} live{}", dump_id, dump_what, others));
+    }
+
     const auto write_data = [this, image_addr, image_size, copy_size, download,
-                             discard_buffer_cache, is_sync, guest_state] {
+                             discard_buffer_cache, is_sync, guest_state, dump_id, dump_what] {
         download.Invalidate();
         // Overtime: the collector stops watching an image's pages before the GPU has copied it, so
         // the guest may have put other data there in the meantime, and that data is the newer.
@@ -324,6 +456,9 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
                                 "Overtime collector: the guest reused {:#x} + {:#x} during the "
                                 "copy, image not written back ({} so far)",
                                 image_addr, image_size, reused);
+                }
+                if (dump_id) {
+                    tex_dump.Line(fmt::format("REUSED {}", dump_id));
                 }
                 if (!is_sync) {
                     runtime.GetStagingPool().FreeDeferred(download);
@@ -357,6 +492,13 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
                     at = std::max(at, end);
                 }
                 write_part(copy_size);
+                if (dump_id) {
+                    std::string parts;
+                    for (const auto& [begin, end] : shaders) {
+                        parts += fmt::format(" {:x}-{:x}", begin, end);
+                    }
+                    tex_dump.Line(fmt::format("AROUND {}{}", dump_id, parts));
+                }
                 static u32 kept = 0;
                 if (++kept <= 32 || kept % 256 == 0) {
                     LOG_WARNING(Core,
@@ -365,6 +507,10 @@ void TextureCache::DownloadImageMemory(ImageId image_id, DownloadMemoryFlags fla
                                 image_addr, copy_size, shaders.size(),
                                 image_addr + shaders.front().second - 64, kept);
                 }
+            }
+            if (dump_id) {
+                tex_dump.OnWritten(dump_id, image_addr, copy_size, dump_what,
+                                   static_cast<const u8*>(download.mapped));
             }
         } else {
             Core::Memory::Instance()->TryWriteBacking(std::bit_cast<u8*>(image_addr),
@@ -1120,6 +1266,9 @@ void TextureCache::RefreshImage(Image& image) {
 
     image.gpu_hash = 0;
     CheckReload(image);
+    if (tex_dump.On()) {
+        tex_dump.OnLoad(image);
+    }
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
@@ -1474,6 +1623,9 @@ void TextureCache::GarbageCollectImages() {
             if (image.gpu_hash == hash) {
                 download_queue.emplace_back(image_id, GuestState{hash, WritebackLog::NowUs()});
             } else {
+                if (tex_dump.On()) {
+                    tex_dump.Line(fmt::format("DROPPED {}", TexDump::Describe(image)));
+                }
                 DeleteImage(image_id);
             }
         }
