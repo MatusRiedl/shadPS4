@@ -298,6 +298,19 @@ struct ColorBuffer {
         return RemapSwizzle(DataFormat(info.format), mrt_swizzle);
     }
 
+    // Overtime: the bank swizzle of an alt-tiled (PS4 Pro) surface, from its address exactly as
+    // Image::GetBankSwizzle takes it. A render target and the texture read from the same memory
+    // must agree on it.
+    u32 GetBankSwizzle() const {
+        const auto tile_mode = GetTileMode();
+        if (!info.alt_tile_mode || !IsMacroTiled(GetArrayMode(tile_mode))) {
+            return 0;
+        }
+        const u32 bpp = NumBitsPerBlock(DataFormat(info.format));
+        const u32 banks = GetAltNumBanks(CalculateMacrotileMode(tile_mode, bpp, NumSamples()));
+        return (base_address >> 4) & (banks - 1);
+    }
+
     NumberFormat GetFixedNumberFormat() const {
         // There is a small difference between T# and CB number types, account for it.
         const auto number_fmt = NumberFormat(info.number_type);

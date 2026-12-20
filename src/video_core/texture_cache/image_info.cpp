@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
+#include "common/overtime_switch.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/buffer.h"
 #include "shader_recompiler/resource.h"
@@ -88,6 +89,13 @@ ImageInfo::ImageInfo(const AmdGpu::ColorBuffer& buffer, AmdGpu::CbDbExtent hint)
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
     alt_tile = Libraries::Kernel::sceKernelIsNeoMode() && buffer.info.alt_tile_mode;
+    // Overtime (OVERTIME_CB_SWIZZLE, on unless "0"): without it the collector writes a render
+    // target back with swizzle 0 and the texture then read from that memory uses its own swizzle,
+    // which swaps the tiles around (scrambled jersey names and numbers).
+    static const bool cb_swizzle = Overtime::SwitchOn("OVERTIME_CB_SWIZZLE");
+    if (cb_swizzle) {
+        bank_swizzle = static_cast<u8>(buffer.GetBankSwizzle());
+    }
 }
 
 ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr htile_address,

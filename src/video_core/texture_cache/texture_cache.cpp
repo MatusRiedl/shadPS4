@@ -136,6 +136,71 @@ static std::vector<std::pair<u64, u64>> FindShaderRanges(VAddr addr, u64 size) {
     return out;
 }
 
+// Overtime: how the collector tiled the images it wrote back, by address, to tell when an image is
+// loaded from that memory with other tiling parameters (its tiles come out scrambled). GPU thread.
+namespace {
+struct TiledAs {
+    u32 size, width, height, pitch, bits, levels;
+    AmdGpu::TileMode tile_mode;
+    u32 bank_swizzle;
+    bool alt_tile, is_target;
+};
+absl::flat_hash_map<VAddr, TiledAs> collected_as;
+
+TiledAs TilingOf(const Image& image) {
+    const auto& info = image.info;
+    return {info.guest_size,
+            info.size.width,
+            info.size.height,
+            static_cast<u32>(info.mips_layout[0].pitch) >> (info.props.is_block ? 2 : 0),
+            info.num_bits,
+            info.resources.levels,
+            info.tile_mode,
+            info.bank_swizzle,
+            info.alt_tile,
+            image.usage.render_target != 0};
+}
+
+void NoteCollected(const Image& image) {
+    if (collected_as.size() > 16384) {
+        collected_as.clear();
+    }
+    collected_as[image.info.guest_address] = TilingOf(image);
+}
+
+void CheckReload(const Image& image) {
+    const auto it = collected_as.find(image.info.guest_address);
+    if (it == collected_as.end()) {
+        return;
+    }
+    const TiledAs was = it->second;
+    const TiledAs now = TilingOf(image);
+    collected_as.erase(it);
+    static u32 reloads = 0, mismatches = 0;
+    ++reloads;
+    if (was.pitch == now.pitch && was.bits == now.bits && was.tile_mode == now.tile_mode &&
+        was.bank_swizzle == now.bank_swizzle && was.alt_tile == now.alt_tile) {
+        if (reloads % 256 == 0) {
+            LOG_WARNING(Core, "Overtime collector: {} reloads, {} with other tiling", reloads,
+                        mismatches);
+        }
+        return;
+    }
+    if (++mismatches <= 64 || mismatches % 256 == 0) {
+        const auto text = [](const TiledAs& t) {
+            return fmt::format("{:#x} {}x{} pitch {} bits {} mips {} tile {} alt {} swizzle {}{}",
+                               t.size, t.width, t.height, t.pitch, t.bits, t.levels,
+                               static_cast<u32>(t.tile_mode), t.alt_tile, t.bank_swizzle,
+                               t.is_target ? " target" : "");
+        };
+        LOG_WARNING(Core,
+                    "Overtime collector: {:#x} was written back as {} and is loaded as {} "
+                    "({} of {} reloads)",
+                    image.info.guest_address, text(was), text(now), mismatches, reloads);
+    }
+}
+} // namespace
+
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                            Vulkan::Runtime& runtime_, AmdGpu::Liverpool* liverpool_,
                            BufferCache& buffer_cache_, PageManager& page_manager_)
@@ -1054,6 +1119,7 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     image.gpu_hash = 0;
+    CheckReload(image);
 
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
@@ -1417,6 +1483,7 @@ void TextureCache::GarbageCollectImages() {
         buffer_cache.ReadEdgeImagePages(slot_images[image_id]);
     }
     for (const auto& [image_id, guest_state] : download_queue) {
+        NoteCollected(slot_images[image_id]);
         DownloadImageMemory(image_id, DownloadMemoryFlags::DiscardBufferCache, guest_state);
     }
 
