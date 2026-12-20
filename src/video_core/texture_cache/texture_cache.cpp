@@ -81,6 +81,7 @@ GcLog gc_log;
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
+static constexpr u64 KEEP_WITH_SHADER_SIZE = 1_MB;
 
 static u64 HashBackingMemory(VAddr virtual_addr, u64 size) {
     static constexpr std::array<u8, Core::GUEST_PAGE_SIZE> zeros{};
@@ -1558,6 +1559,22 @@ void TextureCache::GarbageCollectImages() {
         MarkDirtyIfEdgesModified(image);
         const bool download = image.HasGpuValidData();
         if (download && (!pressured || !image.CanBeDownloaded())) {
+            return false;
+        }
+        // Overtime: guest memory under a GPU-drawn image can hold shader bytes: a program the guest
+        // put there (live) or one left from before the image (dead). The write-back leaves them
+        // alone, so with dead bytes the image loses those pixels for good: the 64x32 maps that place
+        // the name and the numbers on a jersey lost nearly all of their 4 KB. A small image frees
+        // next to nothing, so it stays in VRAM; it is freed as usual once the guest writes there.
+        if (download && image.info.guest_size <= KEEP_WITH_SHADER_SIZE &&
+            !FindShaderRanges(image.info.guest_address, image.info.guest_size).empty()) {
+            static u32 kept = 0;
+            if (++kept == 1 || kept % 4096 == 0) {
+                LOG_WARNING(Core,
+                            "Overtime collector: {:#x} + {:#x} stays in VRAM, shader bytes in its "
+                            "memory ({} so far)",
+                            image.info.guest_address, image.info.guest_size, kept);
+            }
             return false;
         }
         --num_deletions;
